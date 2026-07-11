@@ -75,6 +75,11 @@ const prWorker = new Worker('pr-blast-radius-queue', async job => {
     
     if (brokenFiles.length === 0) {
       console.log(`[WORKER] No dependencies broken. Safe to merge.`);
+      const successComment = `### 🌊 Ripple: AST Blast Radius Report\n\n✅ **Zero Impact.** No downstream dependencies were broken by these changes. Safe to merge!`;
+      
+      console.log(`[WORKER] Posting success report to GitHub...`);
+      await postPRComment(commentsUrl, successComment);
+      console.log(`[WORKER] ✅ Success PR #${prNumber} completed!`);
       return;
     }
 
