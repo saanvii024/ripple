@@ -1,5 +1,7 @@
 # 🌊 Ripple: Asynchronous AST Blast Radius Engine
 
+Install Ripple on your Repository here: https://github.com/apps/ripple-ast-engine
+
 Ripple is an event-driven CI/CD pipeline tool that statically analyzes incoming GitHub Pull Requests. By parsing JavaScript code changes into an Abstract Syntax Tree (AST), Ripple maps project imports and calculates the exact downstream "blast radius" of a code modification, automatically posting a clear structural warning comment back onto the Pull Request.
 
 ## 🏗️ Architecture & System Design
