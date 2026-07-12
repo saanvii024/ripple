@@ -8,16 +8,15 @@ const { calculateBlastRadius } = require('./blast.js');
 const app = express();
 const PORT = process.env.PORT || 3000;
 const GITHUB_SECRET = process.env.GITHUB_WEBHOOK_SECRET;
-const GITHUB_TOKEN = process.env.GITHUB_TOKEN; // Remember to add this in Render!
+const GITHUB_TOKEN = process.env.GITHUB_TOKEN; 
 
-// 1. Dynamic Redis Configuration (Fixes Trap 2)
+
 const redisConfig = process.env.REDIS_URL 
   ? { url: process.env.REDIS_URL } 
   : { host: '127.0.0.1', port: 6379 };
 
 const prQueue = new Queue('pr-blast-radius-queue', { connection: redisConfig });
 
-// --- GITHUB HELPER FUNCTIONS ---
 async function fetchPRDiff(prUrl) {
   const response = await fetch(prUrl, {
     method: 'GET',
@@ -33,8 +32,7 @@ async function fetchPRDiff(prUrl) {
 function extractChangedFiles(diffText) {
   const files = [];
   const lines = diffText.split('\n');
-  const rootDir = process.cwd(); // Dynamically gets the current folder path (Fixes Trap 1)
-  
+  const rootDir = process.cwd();
   for (const line of lines) {
     if (line.startsWith('+++ b/')) {
       const filename = line.replace('+++ b/', '').trim();
@@ -57,7 +55,7 @@ async function postPRComment(commentsUrl, body) {
   if (!response.ok) throw new Error(`Post Error: ${response.statusText}`);
 }
 
-// 2. The Background Worker Engine (Running inside the same free container)
+//Background Worker Engine (Running inside the same free container)
 const prWorker = new Worker('pr-blast-radius-queue', async job => {
   const { prNumber, prUrl, commentsUrl } = job.data;
   console.log(`\n[WORKER] ⚙️ Processing PR #${prNumber}...`);
@@ -85,7 +83,6 @@ const prWorker = new Worker('pr-blast-radius-queue', async job => {
 
     let commentBody = `### 🌊 Ripple: AST Blast Radius Report\n\nChanges in this PR might break these dependent files:\n`;
     brokenFiles.forEach(file => {
-      // Remove the absolute path dynamically so the GitHub comment looks clean
       const displayFile = file.replace(`${process.cwd()}/`, '');
       commentBody += `- \`${displayFile}\`\n`;
     });
@@ -104,7 +101,7 @@ prWorker.on('failed', (job, err) => {
   console.log(`[REDIS] Job ${job.id} has failed with error ${err.message}`);
 });
 
-// 3. The API Gateway Route
+//API Gateway Route
 app.use('/webhook', express.raw({ type: 'application/json' }));
 
 function verifySignature(req, res, next) {
