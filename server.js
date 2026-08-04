@@ -1,112 +1,101 @@
-require('dotenv').config();
-const express = require('express');
-const crypto = require('crypto');
-const path = require('path');
-const { Queue, Worker } = require('bullmq');
-const { calculateBlastRadius } = require('./blast.js');
+import 'dotenv/config';
+import express from 'express';
+import crypto from 'crypto';
+import path from 'path';
+import { Queue, Worker } from 'bullmq';
+import { analyzeBlastRadius } from './ripple.js';
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 const GITHUB_SECRET = process.env.GITHUB_WEBHOOK_SECRET;
-const GITHUB_TOKEN = process.env.GITHUB_TOKEN; 
+const GITHUB_TOKEN = process.env.GITHUB_TOKEN;
+const ENTRY_POINT = process.env.RIPPLE_ENTRY_POINT || './src/index.js';
 
-
-const redisConfig = process.env.REDIS_URL 
-  ? { url: process.env.REDIS_URL } 
+const redisConfig = process.env.REDIS_URL
+  ? { url: process.env.REDIS_URL }
   : { host: '127.0.0.1', port: 6379 };
 
 const prQueue = new Queue('pr-blast-radius-queue', { connection: redisConfig });
 
+// github api helpers
 async function fetchPRDiff(prUrl) {
   const response = await fetch(prUrl, {
-    method: 'GET',
     headers: {
-      'Authorization': `Bearer ${GITHUB_TOKEN}`,
-      'Accept': 'application/vnd.github.v3.diff'
-    }
+      Authorization: `Bearer ${GITHUB_TOKEN}`,
+      Accept: 'application/vnd.github.v3.diff',
+    },
   });
-  if (!response.ok) throw new Error(`API Error: ${response.statusText}`);
-  return await response.text();
+  if (!response.ok) throw new Error(`api error: ${response.statusText}`);
+  return response.text();
 }
 
 function extractChangedFiles(diffText) {
-  const files = [];
-  const lines = diffText.split('\n');
   const rootDir = process.cwd();
-  for (const line of lines) {
-    if (line.startsWith('+++ b/')) {
-      const filename = line.replace('+++ b/', '').trim();
-      files.push(path.join(rootDir, filename));
-    }
-  }
-  return files;
+  return diffText
+    .split('\n')
+    .filter((line) => line.startsWith('+++ b/'))
+    .map((line) => path.join(rootDir, line.replace('+++ b/', '').trim()));
 }
 
 async function postPRComment(commentsUrl, body) {
   const response = await fetch(commentsUrl, {
     method: 'POST',
     headers: {
-      'Authorization': `Bearer ${GITHUB_TOKEN}`,
-      'Accept': 'application/vnd.github.v3+json',
-      'Content-Type': 'application/json'
+      Authorization: `Bearer ${GITHUB_TOKEN}`,
+      Accept: 'application/vnd.github.v3+json',
+      'Content-Type': 'application/json',
     },
-    body: JSON.stringify({ body }) 
+    body: JSON.stringify({ body }),
   });
-  if (!response.ok) throw new Error(`Post Error: ${response.statusText}`);
+  if (!response.ok) throw new Error(`post error: ${response.statusText}`);
 }
 
-//Background Worker Engine (Running inside the same free container)
-const prWorker = new Worker('pr-blast-radius-queue', async job => {
-  const { prNumber, prUrl, commentsUrl } = job.data;
-  console.log(`\n[WORKER] ⚙️ Processing PR #${prNumber}...`);
+function buildCommentBody(affectedFiles) {
+  if (affectedFiles.length === 0) {
+    return `### 🌊 ripple report\n\n✅ **zero impact.** no downstream dependencies were broken. safe to merge!`;
+  }
 
-  try {
+  const rootDir = process.cwd();
+  let body = `### 🌊 ripple report\n\nchanges in this pr might break these dependent files:\n`;
+  affectedFiles.forEach((file) => {
+    body += `- \`${file.replace(`${rootDir}/`, '')}\`\n`;
+  });
+  return body;
+}
+
+// worker setup
+const prWorker = new Worker(
+  'pr-blast-radius-queue',
+  async (job) => {
+    const { prNumber, prUrl, commentsUrl } = job.data;
+    console.log(`\n[worker] processing pr #${prNumber}...`);
+
     const diffText = await fetchPRDiff(prUrl);
     const changedFiles = extractChangedFiles(diffText);
-    
-    if (changedFiles.length === 0) {
-      console.log(`[WORKER] No files changed. Skipping.`);
-      return; 
-    }
 
-    const brokenFiles = calculateBlastRadius(changedFiles);
-    
-    if (brokenFiles.length === 0) {
-      console.log(`[WORKER] No dependencies broken. Safe to merge.`);
-      const successComment = `### 🌊 Ripple: AST Blast Radius Report\n\n✅ **Zero Impact.** No downstream dependencies were broken by these changes. Safe to merge!`;
-      
-      console.log(`[WORKER] Posting success report to GitHub...`);
-      await postPRComment(commentsUrl, successComment);
-      console.log(`[WORKER] ✅ Success PR #${prNumber} completed!`);
+    if (changedFiles.length === 0) {
+      console.log(`[worker] no files changed. skipping.`);
       return;
     }
 
-    let commentBody = `### 🌊 Ripple: AST Blast Radius Report\n\nChanges in this PR might break these dependent files:\n`;
-    brokenFiles.forEach(file => {
-      const displayFile = file.replace(`${process.cwd()}/`, '');
-      commentBody += `- \`${displayFile}\`\n`;
-    });
+    const { affectedFiles } = analyzeBlastRadius(ENTRY_POINT, changedFiles);
+    await postPRComment(commentsUrl, buildCommentBody(affectedFiles));
 
-    console.log(`[WORKER] Posting report to GitHub...`);
-    await postPRComment(commentsUrl, commentBody);
-    console.log(`[WORKER] ✅ PR #${prNumber} completed successfully!`);
-
-  } catch (error) {
-    console.error(`[WORKER] ❌ Execution failed for PR #${prNumber}:`, error.message);
-    throw error; 
-  }
-}, { connection: redisConfig });
+    console.log(`[worker] pr #${prNumber} completed.`);
+  },
+  { connection: redisConfig }
+);
 
 prWorker.on('failed', (job, err) => {
-  console.log(`[REDIS] Job ${job.id} has failed with error ${err.message}`);
+  console.log(`[redis] job ${job.id} failed: ${err.message}`);
 });
 
-//API Gateway Route
+// webhook route
 app.use('/webhook', express.raw({ type: 'application/json' }));
 
 function verifySignature(req, res, next) {
   const signature = req.headers['x-hub-signature-256'];
-  if (!signature) return res.status(401).send('Unauthorized');
+  if (!signature) return res.status(401).send('unauthorized');
 
   const hmac = crypto.createHmac('sha256', GITHUB_SECRET);
   const digest = 'sha256=' + hmac.update(req.body).digest('hex');
@@ -114,8 +103,11 @@ function verifySignature(req, res, next) {
   const signatureBuffer = Buffer.from(signature);
   const digestBuffer = Buffer.from(digest);
 
-  if (signatureBuffer.length !== digestBuffer.length || !crypto.timingSafeEqual(signatureBuffer, digestBuffer)) {
-    return res.status(401).send('Unauthorized');
+  if (
+    signatureBuffer.length !== digestBuffer.length ||
+    !crypto.timingSafeEqual(signatureBuffer, digestBuffer)
+  ) {
+    return res.status(401).send('unauthorized');
   }
   next();
 }
@@ -124,28 +116,30 @@ app.post('/webhook', verifySignature, async (req, res) => {
   const payload = JSON.parse(req.body.toString());
   const event = req.headers['x-github-event'];
 
-  res.status(200).send('Webhook securely received and queued.');
+  res.status(200).send('webhook securely received and queued.');
 
-  if (event === 'pull_request' && (payload.action === 'opened' || payload.action === 'synchronize')) {
-    const prNumber = payload.pull_request.number;
-    
+  if (event === 'pull_request' && ['opened', 'synchronize'].includes(payload.action)) {
     try {
-      await prQueue.add('analyze-pr', {
-        prNumber: prNumber,
-        prUrl: payload.pull_request.url,
-        commentsUrl: payload.pull_request.comments_url
-      }, {
-        attempts: 3,
-        backoff: { type: 'exponential' , delay: 2000 },
-        removeOnComplete: true,
-        removeOnFail: false
-      });
+      await prQueue.add(
+        'analyze-pr',
+        {
+          prNumber: payload.pull_request.number,
+          prUrl: payload.pull_request.url,
+          commentsUrl: payload.pull_request.comments_url,
+        },
+        {
+          attempts: 3,
+          backoff: { type: 'exponential', delay: 2000 },
+          removeOnComplete: true,
+          removeOnFail: false,
+        }
+      );
     } catch (error) {
-      console.error(`[API GATEWAY] ❌ Critical Queue Error:`, error);
+      console.error(`[api gateway] critical queue error:`, error);
     }
   }
 });
 
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`🚀 Unified Ripple Server live on port ${PORT}`);
+  console.log(`🚀 ripple server live on port ${PORT}`);
 });
