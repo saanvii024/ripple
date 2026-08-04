@@ -2,88 +2,94 @@ import { parse } from '@babel/parser';
 import fs from 'fs';
 import path from 'path';
 
-// Wrapped in an exported function for scope isolation
-export function analyzeBlastRadius(entryPointString, targetModifiedString) {
-    const entryPoint = path.resolve(entryPointString);
-    const targetFile = path.resolve(targetModifiedString);
+// extract local imports
+function getLocalImports(absolutePath) {
+  const code = fs.readFileSync(absolutePath, 'utf-8');
+  const ast = parse(code, { sourceType: 'module' });
 
-    // LOCAL SCOPE: Fresh memory for every request
-    const registry = {}; 
-    const visited = new Set(); 
-    const invertedGraph = {};
+  const imports = [];
+  for (const node of ast.program.body) {
+    if (node.type === 'ImportDeclaration') {
+      const importPath = node.source.value;
+      if (importPath.startsWith('.')) {
+        imports.push(path.resolve(path.dirname(absolutePath), importPath));
+      }
+    }
+  }
+  return imports;
+}
 
-    function buildRegistry(absolutePath) {
-        if (visited.has(absolutePath)) return;
-        visited.add(absolutePath);
+// build dependency registry
+function buildRegistry(entryPoint) {
+  const registry = {};
+  const visited = new Set();
 
-        let codeString;
-        try {
-            // Safety: Try to read the file, fail gracefully if it doesn't exist
-            codeString = fs.readFileSync(absolutePath, 'utf-8');
-        } catch (error) {
-            console.error(`[Ripple Error] Missing file: ${absolutePath}`);
-            return;
-        }
-        
-        const ast = parse(codeString, { sourceType: 'module' });
-        registry[absolutePath] = [];
+  function crawl(absolutePath) {
+    if (visited.has(absolutePath)) return;
+    visited.add(absolutePath);
 
-        for (const node of ast.program.body) {
-            if (node.type === 'ImportDeclaration') {
-                const importPath = node.source.value;
-                if (importPath.startsWith('.')) {
-                    const currentDirectory = path.dirname(absolutePath);
-                    let resolvedPath = path.resolve(currentDirectory, importPath);
-
-                    registry[absolutePath].push(resolvedPath);
-                    buildRegistry(resolvedPath);
-                }
-            }
-        }
+    let imports;
+    try {
+      imports = getLocalImports(absolutePath);
+    } catch (err) {
+      console.error(`[ripple] failed to parse ${absolutePath}: ${err.message}`);
+      registry[absolutePath] = [];
+      return;
     }
 
-    function invertDependencyGraph() {
-        for (const file in registry) {
-            invertedGraph[file] = [];
-        }
-        for (const file in registry) {
-            const imports = registry[file];
-            for (const dependency of imports) {
-                if (!invertedGraph[dependency]) {
-                    invertedGraph[dependency] = [];
-                }
-                invertedGraph[dependency].push(file);
-            }
-        }
+    registry[absolutePath] = imports;
+    imports.forEach(crawl);
+  }
+
+  crawl(entryPoint);
+  return registry;
+}
+
+// invert graph
+function invertRegistry(registry) {
+  const inverted = {};
+  for (const file in registry) inverted[file] = [];
+
+  for (const file in registry) {
+    for (const dependency of registry[file]) {
+      if (!inverted[dependency]) inverted[dependency] = [];
+      inverted[dependency].push(file);
     }
+  }
+  return inverted;
+}
 
-    function calculateBFS(changedFile) {
-        const queue = [changedFile];
-        const affectedFiles = new Set();
+// bfs traversal
+function findAffectedFiles(invertedGraph, changedFiles) {
+  const queue = [...changedFiles];
+  const affected = new Set();
 
-        while (queue.length > 0) {
-            const currentFile = queue.shift(); 
-            const impacted = invertedGraph[currentFile] || [];
-            
-            for (const file of impacted) {
-                if (!affectedFiles.has(file)) {
-                    affectedFiles.add(file);
-                    queue.push(file);
-                }
-            }
-        }
-        return Array.from(affectedFiles);
+  while (queue.length > 0) {
+    const current = queue.shift();
+    const dependents = invertedGraph[current] || [];
+
+    for (const file of dependents) {
+      if (!affected.has(file)) {
+        affected.add(file);
+        queue.push(file);
+      }
     }
+  }
+  return Array.from(affected);
+}
 
-    // Run the pipeline
-    buildRegistry(entryPoint);
-    invertDependencyGraph();
-    const radius = calculateBFS(targetFile);
+// main pipeline
+export function analyzeBlastRadius(entryPointString, changedFileStrings) {
+  const entryPoint = path.resolve(entryPointString);
+  const changedFiles = changedFileStrings.map((f) => path.resolve(f));
 
-    // Return the JSON data instead of console logging
-    return {
-        target: targetFile,
-        totalAffected: radius.length,
-        affectedFiles: radius
-    };
+  const registry = buildRegistry(entryPoint);
+  const invertedGraph = invertRegistry(registry);
+  const affectedFiles = findAffectedFiles(invertedGraph, changedFiles);
+
+  return {
+    changedFiles,
+    affectedFiles,
+    totalAffected: affectedFiles.length,
+  };
 }
