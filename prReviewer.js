@@ -2,6 +2,11 @@ import "dotenv/config";
 import OpenAI from "openai";
 import { z } from "zod";
 import { hybridSearch } from "./qdrantIndexer.js";
+import {
+  buildReviewCacheKey,
+  getCachedReview,
+  setCachedReview,
+} from "./reviewCache.js";
 
 export const PrRiskReviewSchema = z.object({
   riskLevel: z.enum(["LOW", "MEDIUM", "HIGH", "CRITICAL"]),
@@ -113,8 +118,30 @@ export async function analyzePrRisk({
   primaryModel = process.env.PRIMARY_MODEL || "openai/gpt-oss-20b",
   fallbackModel = process.env.FALLBACK_MODEL || "openai/gpt-oss-120b",
   timeoutMs = Number(process.env.LLM_TIMEOUT_MS || 12000),
+  useCache = true,
 }) {
   const startTime = Date.now();
+  const cacheKey = buildReviewCacheKey({ diff, blastRadius, changedFiles });
+
+  if (useCache) {
+    const cached = await getCachedReview(cacheKey);
+    if (cached) {
+      const latencyMs = Date.now() - startTime;
+      const saved = cached.tokensUsed || 0;
+      console.log(
+        `[telemetry] cacheHit=true key=${cacheKey.slice(0, 24)}... latencyMs=${latencyMs} tokensSaved=${saved}`
+      );
+      return {
+        ...cached,
+        cacheHit: true,
+        cacheKey,
+        tokensUsed: 0,
+        tokensSaved: saved,
+        latencyMs,
+      };
+    }
+  }
+
   const client = createLlmClient();
 
   let ragChunks = [];
@@ -190,11 +217,25 @@ export async function analyzePrRisk({
     });
   }
 
-  return {
+  const latencyMs = Date.now() - startTime;
+  const responsePayload = {
     ...result,
     fallbackTriggered,
     primaryError,
     ragChunksUsed: ragChunks.length,
-    latencyMs: Date.now() - startTime,
+    cacheHit: false,
+    cacheKey,
+    tokensSaved: 0,
+    latencyMs,
   };
+
+  if (useCache) {
+    await setCachedReview(cacheKey, responsePayload);
+  }
+
+  console.log(
+    `[telemetry] cacheHit=false key=${cacheKey.slice(0, 24)}... latencyMs=${latencyMs} tokensUsed=${result.tokensUsed}`
+  );
+
+  return responsePayload;
 }
