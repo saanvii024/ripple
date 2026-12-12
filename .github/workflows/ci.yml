@@ -1,0 +1,72 @@
+name: Ripple CI
+
+on:
+  push:
+    branches: [main, feat/ripple-2.0]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
+
+      qdrant:
+        image: qdrant/qdrant:latest
+        ports:
+          - 6333:6333
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run syntax checks
+        run: |
+          node --check server.js
+          node --check ripple.js
+          node --check qdrantIndexer.js
+          node --check prReviewer.js
+          node --check reviewCache.js
+          node --check mcpServer.js
+          node --check scripts/smokeQdrant.js
+          node --check scripts/testReviewer.js
+          node --check scripts/benchmarkCache.js
+
+      - name: Run Qdrant hybrid retrieval smoke test
+        env:
+          QDRANT_URL: http://localhost:6333
+        run: node scripts/smokeQdrant.js
+
+      - name: Verify Redis cache key and read/write roundtrip
+        env:
+          REDIS_URL: redis://localhost:6379
+        run: |
+          node -e '
+            import("./reviewCache.js").then(async ({ buildReviewCacheKey, setCachedReview, getCachedReview, closeRedisClient }) => {
+              const key = buildReviewCacheKey({ diff: "diff --git a/a.js b/a.js", blastRadius: ["b.js"], changedFiles: ["a.js"] });
+              await setCachedReview(key, { riskLevel: "LOW", tokensUsed: 120 }, 60);
+              const hit = await getCachedReview(key);
+              if (!hit || hit.riskLevel !== "LOW") throw new Error("Redis cache roundtrip failed");
+              console.log("CI Redis cache check passed:", key);
+              await closeRedisClient();
+            });
+          '
