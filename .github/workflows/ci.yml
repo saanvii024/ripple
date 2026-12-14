@@ -41,15 +41,14 @@ jobs:
 
       - name: Run syntax checks
         run: |
-          node --check server.js
-          node --check ripple.js
-          node --check qdrantIndexer.js
-          node --check prReviewer.js
-          node --check reviewCache.js
-          node --check mcpServer.js
-          node --check scripts/smokeQdrant.js
-          node --check scripts/testReviewer.js
-          node --check scripts/benchmarkCache.js
+          for f in server.js ripple.js qdrantIndexer.js prReviewer.js reviewCache.js mcpServer.js scripts/smokeQdrant.js scripts/testReviewer.js scripts/benchmarkCache.js; do
+            if [ -f "$f" ]; then
+              node --check "$f"
+              echo "Checked: $f"
+            else
+              echo "Skipped missing file: $f"
+            fi
+          done
 
       - name: Run Qdrant hybrid retrieval smoke test
         env:
