@@ -4,6 +4,7 @@ import crypto from 'crypto';
 import path from 'path';
 import { Queue, Worker } from 'bullmq';
 import { analyzeBlastRadius } from './ripple.js';
+import { analyzePrRisk } from './prReviewer.js';
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -11,10 +12,25 @@ const GITHUB_SECRET = process.env.GITHUB_WEBHOOK_SECRET;
 const GITHUB_TOKEN = process.env.GITHUB_TOKEN;
 const ENTRY_POINT = process.env.RIPPLE_ENTRY_POINT || './src/index.js';
 
-const redisConfig = process.env.REDIS_URL
-  ? { url: process.env.REDIS_URL }
-  : { host: '127.0.0.1', port: 6379 };
+function buildRedisConnection() {
+  if (process.env.REDIS_URL) {
+    const parsed = new URL(process.env.REDIS_URL);
+    return {
+      host: parsed.hostname || '127.0.0.1',
+      port: Number(parsed.port || 6379),
+      password: parsed.password || undefined,
+      username: parsed.username || undefined,
+      maxRetriesPerRequest: null,
+    };
+  }
+  return {
+    host: process.env.REDIS_HOST || '127.0.0.1',
+    port: Number(process.env.REDIS_PORT || 6379),
+    maxRetriesPerRequest: null,
+  };
+}
 
+const redisConfig = buildRedisConnection();
 const prQueue = new Queue('pr-blast-radius-queue', { connection: redisConfig });
 
 // github api helpers
@@ -50,16 +66,47 @@ async function postPRComment(commentsUrl, body) {
   if (!response.ok) throw new Error(`post error: ${response.statusText}`);
 }
 
-function buildCommentBody(affectedFiles) {
-  if (affectedFiles.length === 0) {
-    return `### 🌊 ripple report\n\n✅ **zero impact.** no downstream dependencies were broken. safe to merge!`;
+function formatRiskSection(aiResult) {
+  if (!aiResult?.review) {
+    return `\n> ⚠️ AI risk review unavailable (${aiResult?.error || 'no details'}).`;
   }
 
+  const { review, modelUsed, fallbackTriggered, latencyMs, tokensUsed } = aiResult;
+  const lines = [
+    `\n### 🤖 AI Risk Review — \`${review.riskLevel}\` (confidence: ${review.confidence})`,
+    `${review.summary}`,
+    `_Model: \`${modelUsed}\` | Fallback: \`${fallbackTriggered}\` | Latency: \`${latencyMs}ms\` | Tokens: \`${tokensUsed}\`_`,
+  ];
+
+  if (Array.isArray(review.reviewComments) && review.reviewComments.length > 0) {
+    lines.push(`\n**Findings:**`);
+    for (const item of review.reviewComments.slice(0, 6)) {
+      lines.push(
+        `- **[${item.severity.toUpperCase()}]** \`${item.file}\` (${item.lineHint}): ${item.issue} — _Fix: ${item.suggestion}_`
+      );
+    }
+  }
+
+  return lines.join('\n');
+}
+
+function buildCommentBody(affectedFiles, aiResult = null) {
   const rootDir = process.cwd();
-  let body = `### 🌊 ripple report\n\nchanges in this pr might break these dependent files:\n`;
-  affectedFiles.forEach((file) => {
-    body += `- \`${file.replace(`${rootDir}/`, '')}\`\n`;
-  });
+  let body;
+
+  if (affectedFiles.length === 0) {
+    body = `### 🌊 ripple report\n\n✅ **zero impact.** no downstream dependencies were broken. safe to merge!`;
+  } else {
+    body = `### 🌊 ripple report\n\nchanges in this pr might break these dependent files:\n`;
+    for (const file of affectedFiles) {
+      body += `- \`${file.replace(`${rootDir}/`, '')}\`\n`;
+    }
+  }
+
+  if (aiResult) {
+    body += `\n${formatRiskSection(aiResult)}`;
+  }
+
   return body;
 }
 
@@ -78,16 +125,39 @@ const prWorker = new Worker(
       return;
     }
 
+    const rootDir = process.cwd();
     const { affectedFiles } = analyzeBlastRadius(ENTRY_POINT, changedFiles);
-    await postPRComment(commentsUrl, buildCommentBody(affectedFiles));
+    const relativeChanged = changedFiles.map((f) => f.replace(`${rootDir}/`, ''));
+    const relativeAffected = affectedFiles.map((f) => f.replace(`${rootDir}/`, ''));
 
+    let aiResult = null;
+    try {
+      aiResult = await analyzePrRisk({
+        diff: diffText,
+        changedFiles: relativeChanged,
+        blastRadius: relativeAffected,
+      });
+      console.log(
+        `[worker] pr #${prNumber} risk=${aiResult.review.riskLevel} model=${aiResult.modelUsed} fallback=${aiResult.fallbackTriggered}`
+      );
+    } catch (aiErr) {
+      console.error(`[worker] pr #${prNumber} AI risk review error: ${aiErr.message}`);
+      aiResult = { error: aiErr.message };
+    }
+
+    await postPRComment(commentsUrl, buildCommentBody(affectedFiles, aiResult));
     console.log(`[worker] pr #${prNumber} completed.`);
   },
   { connection: redisConfig }
 );
 
 prWorker.on('failed', (job, err) => {
-  console.log(`[redis] job ${job.id} failed: ${err.message}`);
+  console.log(`[redis] job ${job?.id} failed: ${err.message}`);
+});
+
+// health check route
+app.get('/health', (_req, res) => {
+  res.status(200).json({ status: 'ok', service: 'ripple-2.0' });
 });
 
 // webhook route
@@ -96,6 +166,7 @@ app.use('/webhook', express.raw({ type: 'application/json' }));
 function verifySignature(req, res, next) {
   const signature = req.headers['x-hub-signature-256'];
   if (!signature) return res.status(401).send('unauthorized');
+  if (!GITHUB_SECRET) return res.status(500).send('webhook secret not configured');
 
   const hmac = crypto.createHmac('sha256', GITHUB_SECRET);
   const digest = 'sha256=' + hmac.update(req.body).digest('hex');
